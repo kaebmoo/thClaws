@@ -56,6 +56,7 @@ pub mod audit;
 /// ended session as a page in a dedicated KMS and periodically
 /// reconciles it. See `dev-plan/27-self-improving-agent.md`.
 pub mod auto_learn;
+pub mod bash_review;
 pub mod branding;
 pub mod cancel;
 mod cli_completer;
@@ -131,6 +132,7 @@ pub mod multi_tenant;
 pub mod net_guard;
 pub mod oauth;
 pub mod office;
+pub mod payments;
 pub mod permissions;
 /// Phone-home channel — local engine dials out to thClaws.cloud over the
 /// shared bridge transport (dev-plan/44 Tier 1).

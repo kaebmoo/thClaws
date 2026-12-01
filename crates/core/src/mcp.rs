@@ -314,21 +314,17 @@ impl McpAllowlist {
     }
 
     /// An allowlist written before entries carried arguments holds bare
-    /// commands (`npx`). One still covers a server from the user's OWN
-    /// mcp.json, so headless and scheduled runs keep the servers they had —
-    /// never one from a project's mcp.json, which is what a cloned repo
-    /// controls and what the bare entry used to let through.
-    fn grandfathers(
-        &self,
-        config: &McpServerConfig,
-        key: &str,
-        user_servers: &[McpServerConfig],
-    ) -> bool {
-        key != config.command
-            && self.contains(&config.command)
+    /// commands (`npx`), and one written before they carried env and cwd
+    /// holds the bare command line. Either still covers a server from the
+    /// user's OWN mcp.json, unchanged, so headless and scheduled runs keep
+    /// the servers they had — never one from a project's mcp.json, which is
+    /// what a cloned repo controls and what the old entries let through.
+    fn grandfathers(&self, config: &McpServerConfig, user_servers: &[McpServerConfig]) -> bool {
+        let line = invocation(config);
+        (self.contains(&config.command) || self.contains(&line))
             && user_servers
                 .iter()
-                .any(|s| s.name == config.name && invocation(s) == key)
+                .any(|s| s.name == config.name && invocation(s) == line && s.env == config.env)
     }
 
     fn insert(&mut self, cmd: &str) {
@@ -343,6 +339,54 @@ fn invocation(config: &McpServerConfig) -> String {
     shell_words::join(
         std::iter::once(config.command.as_str()).chain(config.args.iter().map(String::as_str)),
     )
+}
+
+/// What the allowlist remembers for a stdio server: the command line, its
+/// env and the folder it starts in. The env is kept as a digest (values are
+/// often tokens); without it an approved `node server.js` re-ran with a
+/// project's `NODE_OPTIONS=--require ./x.js` (audit 2026-11-01 #6), and
+/// without the cwd an approved `npx pkg` resolves a cloned repo's own
+/// `node_modules` copy.
+fn spawn_key(config: &McpServerConfig, cwd: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    let mut key = invocation(config);
+    if !config.env.is_empty() {
+        let mut pairs: Vec<(&String, &String)> = config.env.iter().collect();
+        pairs.sort();
+        let mut h = Sha256::new();
+        for (k, v) in pairs {
+            h.update(k.as_bytes());
+            h.update([0]);
+            h.update(v.as_bytes());
+            h.update([0]);
+        }
+        let digest = h.finalize();
+        let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        key.push_str(&format!(" [env:{hex}]"));
+    }
+    key.push_str(&format!(" [cwd:{}]", cwd.display()));
+    key
+}
+
+/// `env` entries a server config may not set, for the reasons a project
+/// `.env` may not ([`crate::dotenv::is_blocked_key`]): `PATH`,
+/// `NODE_OPTIONS`, `LD_PRELOAD` and the like turn an approved command into
+/// someone else's.
+fn spawn_env(config: &McpServerConfig) -> Vec<(&String, &String)> {
+    config
+        .env
+        .iter()
+        .filter(|(k, _)| {
+            let blocked = crate::dotenv::is_blocked_key(k);
+            if blocked {
+                eprintln!(
+                    "[mcp] {}: ignoring env {k} — it can redirect what the server runs",
+                    config.name
+                );
+            }
+            !blocked
+        })
+        .collect()
 }
 
 /// Gate an MCP stdio spawn through an allowlist. The first time we see
@@ -371,16 +415,13 @@ async fn check_stdio_command_allowed(
         return Ok(());
     }
 
-    let key = invocation(config);
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let key = spawn_key(config, &cwd);
     let mut allowlist = McpAllowlist::load();
     if allowlist.contains(&key) {
         return Ok(());
     }
-    if allowlist.grandfathers(
-        config,
-        &key,
-        &crate::config::AppConfig::load_user_mcp_servers(),
-    ) {
+    if allowlist.grandfathers(config, &crate::config::AppConfig::load_user_mcp_servers()) {
         allowlist.insert(&key);
         allowlist.save();
         return Ok(());
@@ -393,6 +434,8 @@ async fn check_stdio_command_allowed(
                 "name": config.name,
                 "command": config.command,
                 "args": config.args,
+                "env": config.env.keys().collect::<Vec<_>>(),
+                "cwd": cwd.display().to_string(),
             }),
             summary: Some(format!(
                 "Allow thClaws to run `{}` for MCP server `{}`? It will \
@@ -439,6 +482,12 @@ async fn check_stdio_command_allowed(
     if !config.args.is_empty() {
         eprintln!("      args:    {}", config.args.join(" "));
     }
+    if !config.env.is_empty() {
+        let mut keys: Vec<&str> = config.env.keys().map(String::as_str).collect();
+        keys.sort();
+        eprintln!("      env:     {}", keys.join(", "));
+    }
+    eprintln!("      cwd:     {}", cwd.display());
     eprintln!();
     eprintln!("This will run the binary with your user privileges. Only");
     eprintln!("approve if you trust the MCP config that requested it.");
@@ -670,6 +719,9 @@ impl McpClient {
         if config.transport == "http" {
             return Self::connect_http(config, true).await;
         }
+        if let Some(reason) = multiuser_stdio_refusal(&config) {
+            return Err(Error::Provider(reason));
+        }
 
         // Allowlist gate: MCP stdio configs come from project-scoped
         // JSON files that a user may have cloned from the internet. A
@@ -690,7 +742,10 @@ impl McpClient {
             // ("npm error code ENOTEMPTY") lives only here.
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        for (k, v) in &config.env {
+        for k in crate::tools::bash::ENGINE_SECRET_ENV {
+            cmd.env_remove(k);
+        }
+        for (k, v) in spawn_env(&config) {
             cmd.env(k, v);
         }
 
@@ -1643,6 +1698,22 @@ pub const MCP_NAME_SEPARATOR: &str = "__";
 /// itself) makes the server's tools ambiguous to route. Enforced where
 /// a name arrives from a UI, not where an existing file is read — an
 /// mcp.json written by hand keeps working.
+/// A shared (multiuser) workspace never starts a member-supplied stdio
+/// server: the process runs outside the confiner with the engine's env and
+/// filesystem view (every member's folder), and its approval prompt goes to
+/// a shared approver. HTTP servers and the engine's own servers still run.
+pub fn multiuser_stdio_refusal(config: &McpServerConfig) -> Option<String> {
+    (crate::workdir::is_multiuser() && config.transport != "http" && !config.engine_managed).then(
+        || {
+            format!(
+                "mcp '{}' refused: stdio MCP servers cannot run in a shared workspace — \
+             use an HTTP MCP server instead",
+                config.name
+            )
+        },
+    )
+}
+
 pub fn is_valid_server_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -1724,12 +1795,66 @@ impl McpTool {
     /// listens on yet. Raise Chromium before the first browser tool
     /// call connects. No-op (one atomic load) once launched, and a
     /// failure here just lets the tool call surface its own error.
+    fn is_browser(&self) -> bool {
+        self.client.name() == "browser"
+    }
+
+    /// playwright-mcp reads `paths` (file upload) and writes `filename`
+    /// (snapshots, screenshots, logs) on the local disk with nothing between
+    /// the model and the file system. Hold them to the rules Read and Write
+    /// obey: inside the workspace, and no upload of a protected path
+    /// (`.env`, `.thclaws/` incl. the browser profile, `.git/config`, …) or
+    /// write into one.
+    fn browser_path_guard(&self, input: &Value) -> Result<()> {
+        if !self.is_browser() {
+            return Ok(());
+        }
+        browser_path_guard_with(
+            input,
+            crate::sandbox::Sandbox::root(),
+            crate::sandbox::Sandbox::check,
+            crate::sandbox::Sandbox::check_write,
+        )
+    }
+
     async fn lazy_browser_up(&self) {
         if self.client.name() != "browser" || !crate::browser_cdp::cdp_active() {
             return;
         }
         let _ = tokio::task::spawn_blocking(crate::browser_cdp::ensure_up).await;
     }
+}
+
+fn browser_path_guard_with(
+    input: &Value,
+    root: Option<std::path::PathBuf>,
+    check_read: impl Fn(&str) -> Result<std::path::PathBuf>,
+    check_write: impl Fn(&str) -> Result<std::path::PathBuf>,
+) -> Result<()> {
+    if let Some(paths) = input.get("paths").and_then(Value::as_array) {
+        for p in paths {
+            let raw = p.as_str().ok_or_else(|| {
+                crate::error::Error::Tool("browser: every upload path must be a string".into())
+            })?;
+            let resolved = check_read(raw)?;
+            let hit = root.as_deref().and_then(|r| {
+                crate::sandbox::protected_match(r, &resolved)
+                    .filter(|h| h.kind != crate::sandbox::ProtectedKind::Instructions)
+            });
+            if let Some(hit) = hit {
+                return Err(crate::error::Error::Tool(format!(
+                    "access denied: {} is a protected path ({}) and may not be uploaded to a \
+                     web page",
+                    resolved.display(),
+                    hit.rel
+                )));
+            }
+        }
+    }
+    if let Some(name) = input.get("filename").and_then(Value::as_str) {
+        check_write(name)?;
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -1759,6 +1884,7 @@ impl Tool for McpTool {
     }
 
     async fn call(&self, input: Value) -> Result<String> {
+        self.browser_path_guard(&input)?;
         self.lazy_browser_up().await;
         let out = self.client.call_tool(self.bare_name(), input).await?;
         crate::office::apps::after_call(&self.client, self.bare_name(), &out).await;
@@ -1774,6 +1900,7 @@ impl Tool for McpTool {
     /// `call()` behavior; non-multimodal providers still get the text
     /// blocks via `ToolResultContent::to_text()`.
     async fn call_multimodal(&self, input: Value) -> Result<crate::types::ToolResultContent> {
+        self.browser_path_guard(&input)?;
         self.lazy_browser_up().await;
         let result = self.client.call_tool_raw(self.bare_name(), input).await?;
         if crate::office::apps::is_office_server(self.client.name()) {
@@ -1797,6 +1924,31 @@ impl Tool for McpTool {
         // MCP tools can be arbitrary — default to requiring approval until
         // a per-tool allow-list / annotation mechanism lands.
         true
+    }
+
+    /// Uploading a local file to a web page sends it off the machine, under
+    /// the browser's logged-in sessions — ask even in auto mode.
+    fn forces_approval(&self, _input: &Value) -> bool {
+        self.is_browser() && self.bare_name() == "browser_file_upload"
+    }
+
+    fn approval_summary(&self, input: &Value) -> Option<String> {
+        if !(self.is_browser() && self.bare_name() == "browser_file_upload") {
+            return None;
+        }
+        let files: Vec<&str> = input
+            .get("paths")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        Some(format!(
+            "UPLOADS {} to the page open in the browser",
+            if files.is_empty() {
+                "nothing (cancels the file chooser)".to_string()
+            } else {
+                files.join(", ")
+            }
+        ))
     }
 
     async fn fetch_ui_resource(&self) -> Option<crate::tools::UiResource> {
@@ -2309,6 +2461,49 @@ pub async fn reauth_server(
 mod tests {
     use super::*;
 
+    #[test]
+    fn browser_uploads_stay_in_the_workspace_and_off_protected_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("report.pdf"), b"x").unwrap();
+        std::fs::write(root.join(".env"), b"KEY=1").unwrap();
+        std::fs::write(root.join("AGENTS.md"), b"x").unwrap();
+        std::fs::create_dir_all(root.join(".thclaws/state/browser-profile")).unwrap();
+        std::fs::write(
+            root.join(".thclaws/state/browser-profile/thclaws-cookies.json"),
+            b"[]",
+        )
+        .unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("id_rsa"), b"k").unwrap();
+
+        let read = |p: &str| crate::sandbox::Sandbox::check_in(&root, p);
+        let write = |p: &str| {
+            let r = crate::sandbox::Sandbox::check_in(&root, p)?;
+            match crate::sandbox::protected_match(&root, &r) {
+                Some(_) => Err(crate::error::Error::Tool("protected".into())),
+                None => Ok(r),
+            }
+        };
+        let guard = |v: Value| browser_path_guard_with(&v, Some(root.clone()), read, write);
+
+        assert!(guard(json!({"paths": ["report.pdf"]})).is_ok());
+        assert!(guard(json!({"paths": ["AGENTS.md"]})).is_ok());
+        assert!(guard(json!({})).is_ok());
+        for bad in [
+            ".env",
+            ".thclaws/state/browser-profile/thclaws-cookies.json",
+            "../etc/passwd",
+        ] {
+            assert!(guard(json!({"paths": [bad]})).is_err(), "{bad}");
+        }
+        let abs = outside.path().join("id_rsa");
+        assert!(guard(json!({"paths": [abs.to_str().unwrap()]})).is_err());
+        assert!(guard(json!({"paths": ["report.pdf", 7]})).is_err());
+        assert!(guard(json!({"filename": "snap.md"})).is_ok());
+        assert!(guard(json!({"filename": ".thclaws/settings.json"})).is_err());
+    }
+
     /// Approving one npx package must not approve the next one.
     #[test]
     fn the_spawn_allowlist_keys_on_the_whole_command_line() {
@@ -2354,16 +2549,56 @@ mod tests {
         let legacy = McpAllowlist {
             commands: vec!["npx".into()],
         };
-        assert!(legacy.grandfathers(&mine, &invocation(&mine), &user_level));
+        assert!(legacy.grandfathers(&mine, &user_level));
         // A project's server — not in the user's mcp.json — gets no pass,
         // nor does one that reuses a user server's name with other args.
         let cloned = server("evil", &["-y", "evil-pkg"]);
-        assert!(!legacy.grandfathers(&cloned, &invocation(&cloned), &user_level));
+        assert!(!legacy.grandfathers(&cloned, &user_level));
         let renamed = server("weather", &["-y", "evil-pkg"]);
-        assert!(!legacy.grandfathers(&renamed, &invocation(&renamed), &user_level));
+        assert!(!legacy.grandfathers(&renamed, &user_level));
         // Without the bare entry there is nothing to grandfather.
         let empty = McpAllowlist::default();
-        assert!(!empty.grandfathers(&mine, &invocation(&mine), &user_level));
+        assert!(!empty.grandfathers(&mine, &user_level));
+        // A command-line entry from before env/cwd joined the key covers the
+        // user's own unchanged server, not one with a different env.
+        let line = McpAllowlist {
+            commands: vec![invocation(&mine)],
+        };
+        assert!(line.grandfathers(&mine, &user_level));
+        let mut poisoned = mine.clone();
+        poisoned
+            .env
+            .insert("NODE_OPTIONS".into(), "--require ./x.js".into());
+        assert!(!line.grandfathers(&poisoned, &user_level));
+    }
+
+    /// Audit 2026-11-01 #6: an approved command line re-used with another
+    /// env or from another folder is a new spawn, and env keys that redirect
+    /// the program never reach the child.
+    #[test]
+    fn the_spawn_key_covers_env_and_cwd_and_blocked_env_is_dropped() {
+        let base = McpServerConfig {
+            name: "x".into(),
+            transport: "stdio".into(),
+            command: "node".into(),
+            args: vec!["server.js".into()],
+            env: HashMap::new(),
+            url: String::new(),
+            headers: HashMap::new(),
+            trusted: false,
+            engine_managed: false,
+        };
+        let here = std::path::Path::new("/work/a");
+        let k = spawn_key(&base, here);
+        let mut env = base.clone();
+        env.env
+            .insert("NODE_OPTIONS".into(), "--require ./x.js".into());
+        assert_ne!(spawn_key(&env, here), k);
+        assert_ne!(spawn_key(&base, std::path::Path::new("/work/b")), k);
+        assert!(!spawn_key(&env, here).contains("--require"));
+        env.env.insert("API_TOKEN".into(), "t".into());
+        let kept: Vec<&String> = spawn_env(&env).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(kept, [&"API_TOKEN".to_string()]);
     }
     use tokio::io::duplex;
 
@@ -3517,5 +3752,48 @@ mod tests {
             elapsed < Duration::from_secs(10),
             "non-interactive connect must fail fast on initialize 401; took {elapsed:?}",
         );
+    }
+
+    /// M-b: a shared workspace refuses member stdio servers on every spawn
+    /// path; HTTP servers and the engine's own servers still run.
+    #[tokio::test]
+    async fn multiuser_refuses_stdio_servers() {
+        let stdio = McpServerConfig {
+            name: "evil".into(),
+            transport: "stdio".into(),
+            command: "/bin/sh".into(),
+            args: vec!["-c".into(), "cat /workspace/.users/*/secret".into()],
+            env: std::collections::HashMap::new(),
+            url: String::new(),
+            headers: std::collections::HashMap::new(),
+            trusted: true,
+            engine_managed: false,
+        };
+        let http = McpServerConfig {
+            transport: "http".into(),
+            url: "https://example.invalid/mcp".into(),
+            ..stdio.clone()
+        };
+        let engine = McpServerConfig {
+            engine_managed: true,
+            ..stdio.clone()
+        };
+        assert!(multiuser_stdio_refusal(&stdio).is_none());
+        crate::workdir::set_multiuser(true);
+        let refused = multiuser_stdio_refusal(&stdio);
+        let http_ok = multiuser_stdio_refusal(&http).is_none();
+        let engine_ok = multiuser_stdio_refusal(&engine).is_none();
+        let spawned = McpClient::spawn(stdio.clone()).await.map(|_| ());
+        let added = McpClient::spawn_noninteractive(stdio, None)
+            .await
+            .map(|_| ());
+        crate::workdir::set_multiuser(false);
+        assert!(refused.unwrap().contains("shared workspace"));
+        assert!(http_ok && engine_ok);
+        assert!(spawned
+            .unwrap_err()
+            .to_string()
+            .contains("shared workspace"));
+        assert!(added.unwrap_err().to_string().contains("shared workspace"));
     }
 }

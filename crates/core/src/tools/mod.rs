@@ -33,6 +33,7 @@ pub mod kms;
 pub mod ls;
 pub mod md_tables;
 pub mod memory;
+pub mod paid_fetch;
 pub mod pdf_create;
 pub mod pdf_read;
 pub mod plan;
@@ -79,6 +80,7 @@ pub use kms::{
 };
 pub use ls::LsTool;
 pub use memory::{MemoryAppendTool, MemoryReadTool, MemoryWriteTool};
+pub use paid_fetch::PaidFetchTool;
 pub use pdf_create::PdfCreateTool;
 pub use pdf_read::PdfReadTool;
 pub use plan::{EnterPlanModeTool, ExitPlanModeTool, SubmitPlanTool, UpdatePlanStepTool};
@@ -145,6 +147,13 @@ pub trait Tool: Send + Sync {
     /// permission mode is `Ask`. Default: false (read-only). Override for
     /// tools that mutate filesystem or system state.
     fn requires_approval(&self, _input: &Value) -> bool {
+        false
+    }
+
+    /// Ask even when the mode would not (auto), like a tool named in
+    /// `askTools`. Write/Edit use it for the workspace's `AGENTS.md` /
+    /// `CLAUDE.md`, which every later system prompt loads.
+    fn forces_approval(&self, _input: &Value) -> bool {
         false
     }
 
@@ -432,6 +441,9 @@ impl ToolRegistry {
         r.register(Arc::new(PdfReadTool));
         r.register(Arc::new(DocConvertTool));
         r.register(Arc::new(WebFetchTool::new()));
+        if crate::payments::tool_enabled() {
+            r.register(Arc::new(PaidFetchTool::new()));
+        }
         r.register(Arc::new(FetchImagesTool::new()));
         r.register(Arc::new(FolderIndexTool));
         r.register(Arc::new(WebSearchTool::default()));

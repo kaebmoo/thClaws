@@ -199,6 +199,18 @@ fn spawn_event_translator(handle: &SharedSessionHandle, proxy: EventLoopProxy<Us
 /// Windows MessageBox enforces "Yes"/"No" labels; `yes_label`/`no_label`
 /// are only honoured on macOS and Linux, with the message text carrying
 /// the intent on Windows.
+/// Trusting a folder lets its settings run code, so on the desktop it takes
+/// a native dialog: a gui-shell sharing the page's origin can press the
+/// banner's button, not this.
+fn confirm_trust(dir: &std::path::Path) -> bool {
+    native_confirm(
+        "ไว้ใจโฟลเดอร์นี้",
+        &crate::ipc::trust_prompt_text(dir),
+        "ไว้ใจ",
+        "ไม่ตอนนี้",
+    )
+}
+
 pub(crate) fn native_confirm(title: &str, message: &str, yes_label: &str, no_label: &str) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -527,8 +539,14 @@ fn serve_gui_shell_asset(
         // scheme doesn't resolve, so an external bridge script fails to load and
         // `window.thclaws` is undefined — breaking every shell (empty model
         // dropdowns, dead tabs; #184). Inlining works on macOS + Windows alike.
+        //
+        // The shell runs in an opaque-origin iframe (UIView's sandbox has no
+        // allow-same-origin), so its own CSS and JS are inlined here exactly
+        // as the `--serve` mount does: a module script or font loaded from
+        // `thclaws://` by a "null" origin is a CORS request.
+        let inlined = crate::gui_shell::serve::inline_shell_assets(&bytes, &shell);
         Cow::Owned(crate::gui_shell::serve::inject_inline_bridge_with_id(
-            &bytes, shell_id,
+            &inlined, shell_id,
         ))
     } else {
         Cow::Owned(bytes)
@@ -537,6 +555,10 @@ fn serve_gui_shell_asset(
     Response::builder()
         .header("Content-Type", mime)
         .header("X-Content-Type-Options", "nosniff")
+        // What the inlining misses (an image read with fetch, a font, a
+        // dynamic import) is requested from the shell's opaque origin. These
+        // are the shell's own files, already served to the window.
+        .header("Access-Control-Allow-Origin", "*")
         .body(body)
         .expect("build gui-shell asset response")
 }
@@ -1079,27 +1101,13 @@ fn run_gui_inner(
                         continue;
                     }
                     for req in pending {
-                        let payload = serde_json::json!({
-                            "type": "approval_request",
-                            "id": req.id,
-                            "tool_name": req.tool_name,
-                            "input": crate::tool_display::redact_json_value(&req.input),
-                            "summary": req.summary,
-                            "originator": req.originator,
-                        });
+                        let payload = req.frame(true);
                         let _ = proxy_inner.send_event(UserEvent::Dispatch(payload.to_string()));
                     }
                 }
             });
             while let Some(req) = approval_rx.recv().await {
-                let payload = serde_json::json!({
-                    "type": "approval_request",
-                    "id": req.id,
-                    "tool_name": req.tool_name,
-                    "input": crate::tool_display::redact_json_value(&req.input),
-                    "summary": req.summary,
-                    "originator": req.originator,
-                });
+                let payload = req.frame(true);
                 let _ = proxy_for_approval.send_event(UserEvent::Dispatch(payload.to_string()));
             }
         });
@@ -1166,6 +1174,16 @@ fn run_gui_inner(
                 let decoded = urlencoding::decode(rest)
                     .map(|c| c.into_owned())
                     .unwrap_or_else(|_| rest.to_string());
+                // Before the `is_file` probe below: on Windows that probe
+                // alone sends the user's NTLM hash to a `\\host\share`.
+                if crate::sandbox::is_remote_or_device_path(&decoded)
+                    || crate::sandbox::is_remote_or_device_path(&format!("/{decoded}"))
+                {
+                    return Response::builder()
+                        .status(403)
+                        .body(Cow::Borrowed(&b"forbidden"[..]))
+                        .expect("build 403");
+                }
                 // Two URL shapes both reach this route — match the
                 // dual-path lookup in server.rs::serve_project_asset:
                 //   - FilesView builds absolute paths (`/Users/.../foo.png`);
@@ -1295,6 +1313,17 @@ fn run_gui_inner(
         .with_devtools(devtools_on)
         .with_ipc_handler(move |req| {
             let body = req.body();
+            // Only the window's own page talks to the engine. wry delivers
+            // messages from subframes too (a gui-shell, an MCP-App widget,
+            // an HTML file previewed in Files), and every one of those is
+            // page content: none of our own iframes sends IPC directly (the
+            // gui-shell bridge goes through the parent's postMessage
+            // allowlist). Letting them through gave any such page
+            // `approval_response`, `shell_input` and browser takeover.
+            if !crate::ipc::is_top_frame_uri(&req.uri().to_string()) {
+                eprintln!("[ipc] refused a message from a subframe: {}", req.uri());
+                return;
+            }
             // dev-plan/59 §7.6 step 3: in host mode every frame belongs to a
             // bot. Forwarded verbatim — the host does not parse the protocol,
             // and a frame it does not recognise is an agent frame, which is
@@ -1337,6 +1366,11 @@ fn run_gui_inner(
                         for frame in crate::bots::migrate::workspace_notice_frames(root) {
                             let _ = proxy_for_bots.send_event(UserEvent::Dispatch(frame));
                         }
+                    } else if let Some(frame) = std::env::current_dir()
+                        .ok()
+                        .and_then(|cwd| crate::bots::migrate::stuck_migration_notice(&cwd))
+                    {
+                        let _ = proxy_for_bots.send_event(UserEvent::Dispatch(frame));
                     }
                 }
                 if kind == "get_cwd" {
@@ -1363,6 +1397,7 @@ fn run_gui_inner(
                     };
                     let initial_tab = std::fs::read_to_string(dir.join(".thclaws/settings.json"))
                         .ok()
+                        .filter(|_| crate::config::trust::is_folder_trusted(&dir))
                         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                         .and_then(|v| v.get("guiShell").cloned())
                         .and_then(|g| {
@@ -1419,6 +1454,36 @@ fn run_gui_inner(
                         serde_json::json!({ "type": "confirm_result", "id": id, "ok": ok })
                             .to_string(),
                     ));
+                    return;
+                }
+                // Trust belongs to the window too: the bot's `--serve` takes
+                // it only from a browser, and this bridge isn't one. The
+                // agent's folder is what its process loads settings from.
+                if kind == "workspace_trust" {
+                    let slug = bridge_for_ipc
+                        .lock()
+                        .ok()
+                        .and_then(|b| b.as_ref().map(|b| b.slug.clone()))
+                        .unwrap_or_default();
+                    let Some(root) = host_root_for_ipc.as_ref().filter(|_| !slug.is_empty())
+                    else {
+                        return;
+                    };
+                    let dir = crate::bots::resolve_agent_dir(root, &slug);
+                    if !confirm_trust(&dir) {
+                        let _ = proxy_for_bots
+                            .send_event(UserEvent::Dispatch(crate::ipc::trust_declined_frame()));
+                        return;
+                    }
+                    let (ok, frame) = crate::ipc::trust_workspace(&dir);
+                    let _ = proxy_for_bots.send_event(UserEvent::Dispatch(frame.to_string()));
+                    if ok {
+                        if let Ok(link) = bridge_for_ipc.lock() {
+                            if let Some(bridge) = link.as_ref() {
+                                bridge.send(r#"{"type":"workspace_trust_apply"}"#.to_string());
+                            }
+                        }
+                    }
                     return;
                 }
                 if kind == "pick_directory" {
@@ -1658,6 +1723,15 @@ fn run_gui_inner(
                             }
                         }
                     }
+                }
+                if msg.get("type").and_then(|t| t.as_str()) == Some("workspace_trust") {
+                    let dir = std::env::current_dir().unwrap_or_default();
+                    if confirm_trust(&dir) {
+                        crate::ipc::trust_and_apply(&ipc_ctx, &dir);
+                    } else {
+                        (ipc_ctx.dispatch)(crate::ipc::trust_declined_frame());
+                    }
+                    return;
                 }
                 if crate::ipc::handle_ipc(msg.clone(), &ipc_ctx) {
                     return;
@@ -2102,6 +2176,33 @@ mod gui_shell_asset_tests {
                 "rest {rest:?} should be the inline-bridge-injected index.html",
             );
         }
+    }
+
+    /// The desktop shell iframe has an opaque origin, so the shell's own
+    /// `style.css` / `main.js` are inlined (as on `--serve`) and what is
+    /// still fetched carries a CORS header.
+    #[test]
+    fn desktop_shell_html_is_self_contained_for_an_opaque_origin() {
+        let reg = crate::gui_shell::ShellRegistry::builtin_only();
+        let res = serve_gui_shell_asset(&reg, "media-studio/");
+        let html = String::from_utf8_lossy(res.body()).to_string();
+        assert!(
+            !html.contains(r#"src="main.js""#),
+            "main.js should be inlined"
+        );
+        assert!(
+            !html.contains(r#"href="style.css""#),
+            "style.css should be inlined"
+        );
+        assert_eq!(
+            res.headers()
+                .get("Access-Control-Allow-Origin")
+                .map(|v| v.to_str().unwrap()),
+            Some("*")
+        );
+        let css = serve_gui_shell_asset(&reg, "media-studio/style.css");
+        assert_eq!(css.status(), 200);
+        assert!(css.headers().contains_key("Access-Control-Allow-Origin"));
     }
 
     #[test]

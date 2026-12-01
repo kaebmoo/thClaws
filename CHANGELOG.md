@@ -7,6 +7,277 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.158.0] — 2026-11-27
+
+A release for people who run thClaws on an AIServer Suite: image, video and speech now use the box's own models, in chat and in Media Studio.
+
+### Added
+
+- **Media on the AIServer Suite's own models.** On the box, image generation uses Z-Image Turbo and Qwen-Image 2.1, image to image goes to the Suite's compose and refine, video uses its LTX model, and speech uses its voices. Nothing needs setting up: thClaws finds the Suite and makes the local models the default. With the box's cloud switch off, only the local models are offered. A Suite set in Settings on another machine adds its models to the list without changing the default.
+- **Media Studio lists what the Suite offers.** Local models come first, marked "(ในเครื่อง)", and the speech voice list shows the box's voices. A Generate that runs on the box's own models no longer asks for approval.
+- **Pick a picture from the Media Studio gallery to edit or animate.** Right-click an image, use the ⋯ button on it, or open it and press Edit or To video; the mode switches and the source is filled in.
+- **The media tools are on in chat on an AIServer box** without a setting.
+- **New models in the catalogue**, among them `gpt-6.2-sol-healthcare`, `gpt-6.2-astra-healthcare`, `solar-mini-4-5` and `mimo-v2.6-flash-mopd`.
+
+### Fixed
+
+- **A generated picture shows in the chat.** The image tool now hands the model the line that displays it; a small local model used to answer "here it is" with nothing to see.
+
+## [0.157.0] — 2026-11-24
+
+A release for people who run an AIServer Suite: its nine capabilities get a built-in shell, and the chat composer gains a voice mode.
+
+### Added
+
+- **A built-in AI Server shell for an AIServer Suite.** It covers LLM, OCR, TTS, ASR, image, video, 3D, music and RAG through the Suite API v1. The shell shows only where thClaws reaches a Suite: on the box itself, in an Enterprise workspace, or with a Suite set in Settings. The engine makes each call and holds the key, so no key reaches the page.
+- **Settings → AI Server Suite connects a Suite on another machine.** Enter its address and key, then press Test. Its models join the model list without replacing a LiteLLM endpoint you already set, and models the Suite reports as not loaded are left out.
+- **Voice mode in the chat composer, on a Suite.** Hold the mic to talk. With the speaker on, the reply is read aloud as one stream and stops when you send a new message, press the mic or turn the speaker off. A voice turn asks the model for a short spoken answer, and a picker beside the voice sets whether Thai replies end in ค่ะ or ครับ. Without a Suite the composer shows no voice buttons.
+- **New models in the catalogue**, among them `claude-fable-5-2`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gemini-4-hydrogen`, `gemini-4-neon`, `qwen4-max`, `kimi-k3.1-pro` and `glm-5.4`.
+
+### Fixed
+
+- **File previews load when thClaws is served under a path prefix.** The PDF preview asked for its file at the site root and came back empty.
+
+### Changed
+
+- **`lopdf` is bumped from 0.31 to 0.42** ([#229](https://github.com/thClaws/thClaws/pull/229)).
+- **The macOS app declares why it asks for the microphone**, so the system prompt appears the first time you use voice mode.
+
+## [0.156.0] — 2026-11-13
+
+A fix for agents whose subagents or scripts pinned a model that's no longer offered.
+
+### Fixed
+
+- **A subagent's pinned `model:` falls back to the session model on cloud workspaces when the gateway doesn't serve that provider.** Before, a cloud workspace counted its placeholder provider key as usable. Every call to the pinned provider failed with 401, as the research agent's planner, searcher and fetcher did once DeepSeek was withdrawn. The desktop is unchanged: a provider you have a key for is still honoured.
+
+### Added
+
+- **Bash commands see the calling agent's model as `THCLAWS_MODEL`.** Agent scripts that call an LLM themselves can follow the model the user picked instead of hard-coding one.
+
+## [0.155.0] — 2026-11-12
+
+A security fix for Bash confinement on Linux, plus an opt-in web search backend.
+
+### Security
+
+- **Bash is confined again on Linux hosts that block unprivileged user namespaces**, such as Ubuntu 24.04 and DGX Spark/Station. Two things combined to leave Bash commands and hooks running with the user's full rights, with only the "No OS sandbox on this host" warning:
+  - The Landlock probe ran its helper with piped stdio. `/dev/stdout` and `/dev/stderr` then pointed at a pipe, Landlock refused a rule on it, and the whole ruleset failed.
+  - The bubblewrap fallback is blocked by AppArmor on those hosts.
+
+  Landlock now skips pipe and socket paths, so the workspace sandbox enforces there.
+
+### Added
+
+- **Keenable as an opt-in WebSearch backend** ([#235](https://github.com/thClaws/thClaws/pull/235), thanks @KGKallasmaa). It joins the `auto` chain only when `KEENABLE_API_KEY` is set. With `searchEngine: "keenable"` it uses Keenable's key-free endpoint if no key is set.
+
+## [0.154.0] — 2026-11-12
+
+A small release. It fixes chat-bridge approvals ([#236](https://github.com/thClaws/thClaws/issues/236)) and brings every thClaws install onto the same version.
+
+### Fixed
+
+- **Connecting LINE, Telegram or Messenger in the desktop app keeps an explicit `permissions: auto`** ([#236](https://github.com/thClaws/thClaws/issues/236)). The bridge used to switch every session to approvals-in-the-chat, so a project set to auto got an approval prompt in the chat for every tool. Now only an explicit `"permissions": "auto"` in `.thclaws/settings.json` stays auto. Without it, approvals still go to the chat. The headless bots already behaved this way (#160).
+
+## [0.153.0] — 2026-11-06
+
+A release for agent payments and for hardening the GUI, browser and `--serve` paths. It also makes `thclaws -p` reproducible and machine-readable, and fixes how reasoning, cookies, uploads and spreadsheets behave.
+
+### Security
+
+- **`--serve` and the desktop GUI no longer share the session token across origins.** GUI shells now get an opaque origin like `--serve`, closing the channel that let any other page on the same host read the tab's token.
+- **The desktop GUI refuses every IPC message from a subframe.** Browser IPCs are refused in multiuser servers, and the address bar accepts only `http(s)` targets.
+- **The browser keeps its cookie jar and profile owner-only.** There's no launch into a held DevTools port, and `/file-asset` withholds the profile and `.home` paths.
+- **`calamine` is bumped to 0.38** (RUSTSEC-2026-0436) to stop a malformed `.xls` from exhausting memory in the OLE2 parser.
+
+### Added
+
+- **Agent payments arrive behind the Payments settings.** Transactions carry a user-approval gate, a ledger, monthly caps and allowed payment sources, with a Payments section in the sidebar (dev-plan/74).
+- **`thclaws -p` becomes reproducible and machine-readable.** `--request-log` records each reply's reasoning, tool calls and finish reason; `--bare`, `THCLAWS_FIXED_DATE`, `--seed` and `--prompt-file` pin a reproducible prompt; JSON output, a timeout and real exit codes are added.
+
+### Fixed
+
+- **`--serve`: chat-tab uploads carry the bot and token** with a loopback origin when the upload is forwarded over HTTP.
+- **OpenRouter vLLM reasoning is read from `delta.reasoning`**, so thinking output from a reasoning parser no longer goes missing.
+- **The spreadsheet hint works without XlsxRead** by looking at the raw rows before choosing a header.
+- **The chatbot shell's token/cost footer sits on its own line** under the reply instead of running into it.
+- **Browser sandbox upload paths and filenames are fixed**, and uploads always ask before writing.
+
+### Security
+
+- **gui-shells on the desktop run in their own origin**, as they already did on `--serve`. Before, a shell, whether agent-authored or from a cloned project, shared the app's origin: through the page it could answer approval prompts, read the Browser tab and drive the managed browser. Shells now reach the app only through the bridge's allowlist. Their own CSS and JS are inlined, and storage and fetch are relayed by the bridge, so existing shells keep working.
+- **Pages inside the desktop window can no longer talk to the engine directly.** A gui-shell, an MCP-App widget or an HTML file previewed in Files could post IPC messages straight to the engine. These included answering approval prompts, typing into the chat, and driving the managed browser. Only the window's own page is accepted now.
+- **The managed browser follows the file rules:**
+  - `browser_file_upload` can only upload files inside the workspace, never `.env`, `.thclaws/` or other protected paths, and always asks first, even in auto mode.
+  - Files the browser saves (`filename:` on snapshots, screenshots and logs) obey the same write rules as Write.
+- **Playwright MCP is pinned** (0.0.84) instead of `@latest`, so a new upstream tool can't reach the model unreviewed.
+- **Browser cookies are owner-only on disk.** The saved cookie jar is 0600 and the profile folder 0700. On a cloud runner, `/file-asset` refuses the browser profile and `$HOME`.
+- **The Browser tab's address bar opens http(s) pages only.**
+- **The browser won't launch into a DevTools port another process already holds**, so it can't hand that process the cookie jar.
+- **The system prompt now says page content is data, not instructions.**
+
+### Added
+
+- **Agent payments (testnet, off by default).** Agents can pay per use for web pages and APIs that answer `402 Payment Required` (x402 on Base Sepolia, test USDC only; no real money moves, and mainnet networks are refused).
+  - **A payment always needs a reason to go ahead:** a standing mandate in settings (`paymentMandates`: total, daily, monthly, per-payment cap, payees, sources) or a person.
+  - **The approval prompt offers approve once, allow within a budget, or deny.** There is no "always allow".
+  - **`thclaws -p` never pays without a mandate**, and no headless or team agent pays outside one.
+  - **`WebFetch` pays a paywalled page through the same gate**, and a new `PaidFetch` tool handles POST and APIs.
+  - **`paymentAllowedSources` refuses any other source before a prompt is shown**, and `paymentAgents` limits which agents may pay.
+  - **Every attempt, paid or refused, goes to `.thclaws/state/payments/ledger.jsonl`**, and the desktop shows a Payments panel with what is left on each budget.
+  - **Enterprise policies gain a `payments` block** (`allowed_sources`, `max_per_request`, `monthly_budget`, `agents`). Inside it the agent pays without asking; outside it the payment is refused. A policy without the block refuses every payment.
+  - **Turn it on** with `paymentsEnabled: true` and a testnet key in `THCLAWS_X402_TEST_KEY` (or the keychain entry `x402-testnet`).
+- **`thclaws -p` for scripts and batch runs (training rollouts, evals, CI):**
+  - `--output-format json` prints one object at the end: `result`, `stop_reason`, `exit_code`, `iterations`, `tool_calls`, `usage`, `elapsed_ms` and `session_id`.
+  - `--timeout <secs>` stops the turn, saves the session and exits 124.
+  - `--temperature` and `--top-p` (or `THCLAWS_TEMPERATURE` / `THCLAWS_TOP_P`) are sent by OpenAI-compatible providers (`oai/`, `vllm/`, OpenAI). `--max-tokens` overrides `maxTokens` for the run.
+  - `--seed <n>` (or `THCLAWS_SEED`) is sent alongside temperature for repeatable samples.
+  - `--bare` (or `THCLAWS_BARE=1`) builds the system prompt from the base prompt, the date and the working directory only. It leaves out git, CLAUDE.md/AGENTS.md, memory, KMS, skills, MCP and host-detected sections, so runs in different folders or machines send the same prompt. `THCLAWS_FIXED_DATE=YYYY-MM-DD` freezes the date the prompt states.
+  - `--prompt-file <path>` and `--system-prompt-file <path>` read text from a file, or from stdin with `-`.
+  - `--request-log <file>` (or `THCLAWS_REQUEST_LOG`) records the whole trajectory as JSONL with timestamps. A `request` line has each body sent to the model, exactly as sent (system prompt, tool schemas, messages); headers and keys are not written. A `response` line follows with the reply as the model produced it: content, reasoning, tool calls with their raw arguments, `finish_reason` and usage. OpenAI-compatible providers only.
+
+### Fixed
+
+- **Thinking from vLLM is no longer dropped.** vLLM with a reasoning parser streams it as `delta.reasoning`, not `delta.reasoning_content`. This covers the AI Server Suite's Qwen and OpenRouter. It now shows as thinking and is kept in the session.
+- **Reading a spreadsheet without XlsxRead** gets a working suggestion: look at the raw rows with pandas `header=None` before picking the header row, since title rows often sit above it.
+
+### Changed
+
+- **`thclaws -p` exit codes:** 3 when the turn hits `--max-iterations`, 4 when it stops on a repeated tool loop, 124 on `--timeout`. These used to exit 0. A provider error still exits 1, and the session is now saved before it exits.
+
+## [0.152.0] — 2026-11-02
+
+**A security release for `--serve` and Windows.** If you run `thclaws --serve`, upgrade: v0.151.0 stored the server token in a cookie that the browser also sent to every other port on the same host.
+
+### Security
+
+- **`--serve` no longer puts the token in a cookie.** In v0.151.0, opening `/?token=…` stored the raw token in a cookie. Browsers don't separate cookies by port, so any other server on the same host could read it, including a dev server, Jupyter or `python -m http.server`. With it, that server could open the session and upload files. Now:
+  - the page removes `token` from the address bar and keeps it for that tab only;
+  - the cookie holds a hash of the token, is set only when a gui-shell page loads, and lets the browser fetch only that gui-shell's CSS and scripts;
+  - the old cookie is deleted the first time the browser visits an upgraded server.
+  - If you ran v0.151.0 with your own `THCLAWS_SERVE_TOKEN`, change it.
+- **Plugin and skill zips can't install files with unsafe permissions.** setuid, setgid and world-writable bits are dropped.
+- **Lookalike characters can't get around protected paths.** `.thclawſ` (with a long s) opens `.thclaws` on macOS and is now refused the same way.
+- **More environment variables are refused from a project `.env`:** the Windows ones `SystemRoot`, `windir`, `ProgramData`, `PSModulePath` and similar.
+
+### Added
+
+- **Experimental: an LLM second opinion on Bash commands, in shadow mode.** With `THCLAWS_BASH_REVIEW=shadow`, a model rates each Bash command allow, ask or block. It logs the rating next to what you actually decided, in `.thclaws/state/logs/bash-review.jsonl`. It never blocks or delays anything. It uses the session model, or `THCLAWS_BASH_REVIEW_MODEL`, and is off in multiuser servers.
+
+### Changed
+
+- **A team lead can't power off or schedule jobs on macOS and Linux either.** `shutdown`, `reboot`, `crontab`, `at`, `systemd-run`, `launchctl load`/`bootstrap` and `systemctl enable` are refused for the lead, as on Windows. It looks at the command being run, so a commit message containing "shutdown" is fine.
+- **Windows: Bash and hooks can't read the clipboard** or change display or system settings. Writing to the clipboard with `| clip` still works.
+- **Windows: the destructive-command warning understands cmd.exe and PowerShell.** Examples are `rd /s`, `del /s`, `format` and `Remove-Item -Recurse`, including aliases and flags in any order.
+- **Windows: file tools refuse names Windows treats specially.** These are alternate data streams (`a:b`), short `8.3` names, device names (`CON`, `NUL`, `COM1`…), and names ending in a dot or space.
+
+### Fixed
+
+- **Windows: quoted arguments in Bash commands arrive intact.** `git commit -m "a b"` reached git as `\"a` and `b\"`.
+- **Windows: an app started from Bash keeps running** after the command finishes (`start <url>`, `code .`). Stop and timeouts still end everything the command started.
+- **Windows: a command that starts an app no longer hangs the turn** until you close the app.
+- **Bash output is capped at 16 MiB in memory** while a command runs, so a command that floods output can't exhaust memory.
+- **A deeply nested `cmd /c` or `powershell -c` command can't crash thClaws.**
+- **Elixir's `iex` is no longer flagged** as PowerShell's `Invoke-Expression` outside Windows.
+
+## [0.151.0] — 2026-11-01
+
+**Fixes for Anthropic sessions and for gui-shells on a server that uses a token.**
+
+### Added
+
+- **Anthropic API keys that aren't scoped to a workspace** (#232). Set `ANTHROPIC_WORKSPACE_ID`, and thClaws sends it as `anthropic-workspace-id` on messages and on the model list. Workspace-scoped keys need nothing.
+
+### Fixed
+
+- **Continuing an Anthropic session that holds thinking no longer fails** with `thinking.thinking: Field required` (#233). Earlier turns' thinking now goes out in the shape Anthropic expects, with its signature. Thinking that came from another provider, which has no signature, is left out, and Gemini's `thought_signature` is no longer sent on tool calls.
+- **gui-shells load their CSS and scripts on a `--serve` that requires a token.** A page opened with `?token=` fetched `style.css` and `main.js` without it and got 401. The token is now kept in an HttpOnly cookie for that port, so the page's other requests pass too.
+
+## [0.150.0] — 2026-11-01
+
+**A security release: tighter sandboxing on every platform, a "trust this folder" prompt, and `/cloud push`/`pull` fixes for agent workspaces.** Some defaults are stricter; read *Changed* before upgrading a server.
+
+### Added
+
+- **"Trust this folder?" banner.** A folder's own settings that can run code or grant permissions are held back until you trust it: hooks, permission mode, Bash sandbox settings, MCP servers from `.mcp.json`, chat-bridge bindings, gui-shells that ask for permissions. The banner lists what would be enabled. On the desktop, trusting needs a confirmation in a native system dialog, so a page inside the app can't approve it. If the settings change after you trust a folder, it asks again. Agents installed from the official thClaws catalog are trusted automatically.
+- **A banner when Bash runs without a sandbox** (Windows, or Linux without Landlock or bubblewrap). The approval prompt says so too.
+- **thclaws.cloud plan usage** shows as two live bars (5 hours, 7 days) in the sidebar.
+
+### Changed
+
+- **A loopback `--serve` now always requires a token.** With no `THCLAWS_SERVE_TOKEN`, it makes one at startup and prints `http://…/?token=…`. Scripts that called `/ws`, `/upload` or `/file-asset` on 127.0.0.1 without a bearer get 401. Set your own `THCLAWS_SERVE_TOKEN`, or `THCLAWS_SERVE_BEHIND_PROXY=1` if an authenticating proxy is in front. `/healthz` and `/v1` are unchanged. A `--bind 0.0.0.0` server still needs `THCLAWS_SERVE_TOKEN` set by you.
+- **Agents can't write the workspace's own configuration.** Write, Edit and sandboxed Bash are refused for `.thclaws/`, `.claude/`, `.mcp.json`, `.env` and `.env.*` (except `.env.example`, `.env.sample`, `.env.template`), `.git/config`, `.git/hooks/` and `.git/info/`. Writing `AGENTS.md` or `CLAUDE.md` always asks first, even in auto mode. In an existing repository, sandboxed `git config`, `git remote add` and `git submodule add` now fail; run them yourself.
+- **The project `.mcp.json` and `.claude/mcp.json` load only in a trusted folder.** `.thclaws/mcp.json` is unchanged. An approved MCP server is approved for its exact command, environment and working directory; its `env` can't set `PATH`, `NODE_OPTIONS` or the other blocked variables.
+- **Chat bridges:** a project's LINE, Telegram, Messenger or Remote binding reconnects at startup only in a trusted folder. `!command` from a chat is refused. In Telegram groups, only users in `allow_from` can approve a tool call. An EE policy with `allow_remote: false` now turns off every bridge, not only thClaws Remote.
+- **`agent/*` models run without Claude Code's built-in tools**, so Bash, Write and the rest go through thClaws' own tools, sandbox and approvals. A folder you haven't trusted can't select an `agent/*` model.
+
+### Fixed
+
+- **`/cloud push`, `pull` and `revision` in a multi-agent workspace move the whole workspace,** not just the agent's own folder. Pull is no longer blocked by agent-team logs and locks that change on both ends, or by a session file the app rewrote when it opened.
+- **`/cloud pull` doesn't bring in git hooks.** A pulled `.git/config` that changes a setting able to run commands (`core.fsmonitor`, `core.sshCommand`, `alias.x = !…`, filters, credential helpers, includes) keeps your local file. The pull says what it skipped.
+- **thClaws's own `git` calls never run a repository's hooks or fsmonitor.**
+- **Bash and the Terminal can no longer reach the app's own server.** The token isn't passed through the environment, the Terminal opens only for the app's own window or browser tab, and on macOS sandboxed Bash can't connect to thClaws's ports.
+- **Windows:** paths like `\\server\share` are refused before anything touches the network. Agent and sync archives can't write outside their folder. Stop and timeouts end the whole process tree. `cmd.exe` no longer runs programs from the current folder ahead of `PATH`. Hook commands can't be injected through `%THCLAWS_TOOL_OUTPUT%`, and `.env` can't move `USERPROFILE` or `APPDATA`.
+- **Shared (multi-user) workspaces keep every member in their own folder,** including tool calls from gui-shells, workflows and office tools. Members can't add stdio MCP servers or install plugins. KMS is per member. Bash refuses to run when it can't be sandboxed.
+- **File uploads can't be redirected through a symlink,** and the `_uploads` folder is checked before it is created.
+
+## [0.149.0] — 2026-10-29
+
+**Windows workspaces upgrade again.** The fix for #226 in 0.148 addressed the wrong cause. This release removes the real one, and was tested on Windows 11.
+
+### Fixed
+
+- **Upgrading a single-agent workspace works on Windows** (#226). During the upgrade, thClaws held its own lock file inside `.thclaws` while moving that folder. Windows refuses to move a folder with an open file inside, so every upgrade failed with error 5, both on launch and with `thclaws bots migrate`. The lock now lives outside the workspace, in `~/.config/thclaws/locks/`. A workspace left half-upgraded finishes the next time you open it, even if 0.148 had given up on it after three tries.
+
+## [0.148.0] — 2026-10-29
+
+**Deeper reasoning where models offer it, a new provider, and a fix for Windows workspaces stuck mid-upgrade.**
+
+### Added
+
+- **Thinking levels `xhigh` and `max`.** Set them with `/thinking 4` (`xhigh`) or `/thinking 5` (`max`), or with the two new pills in the sidebar. A model that offers a level gets it by name. A model that doesn't gets the nearest value it accepts: `xhigh` falls back to `high`, and `max` sends the highest value the model takes. Anthropic models that take a token budget get the largest budget the request allows.
+- **Requesty provider** (thanks @Thibaultjaigu, #224). Requesty is an OpenAI-compatible router with one key for many vendors. Use the `requesty/<model>` prefix and set `REQUESTY_API_KEY`. For EU routing, set `REQUESTY_BASE_URL=https://router.eu.requesty.ai/v1`.
+
+### Changed
+
+- **The reasoning-effort values each model accepts now live in `model_catalogue.json`** (`reasoning_efforts`), not in code. This covers OpenAI and xAI `reasoning_effort`, Gemini 3 `thinkingLevel` and Anthropic adaptive effort. They were measured against the live APIs.
+- **A raw `/thinking <tokens>` budget above 64 000 now counts as `xhigh`, and above 200 000 as `max`.** These match the thresholds Anthropic's adaptive models already used.
+
+### Fixed
+
+- **Windows: a workspace no longer restarts itself on every launch** (#226). The upgrade to the multi-agent layout tried to move `.thclaws` while the previous process was still exiting and holding it, and failed with error 5 each time. It now waits for that process to exit. After three failed attempts it stops retrying on launch and shows a notice that points at `thclaws bots migrate`.
+- **The Responses API (ChatGPT Codex) sends effort values the model accepts.** Before this, GPT-5.1 and later got `minimal`, which they reject.
+- **Large thinking budgets no longer exceed `max_tokens`** on Anthropic and opencode-go models that take a budget, and Gemini 2.5 Pro's budget is capped at 32 768.
+- **The KMS viewer's HTML sanitizer is updated** (DOMPurify 3.4.17).
+
+## [0.147.0] — 2026-10-29
+
+**A security release.** An outside review before the thClaws Enterprise launch found ways for a cloned project, a web page or an agent-built UI tab to reach further than it should. This release closes them. Some defaults are stricter, so read *Changed* if you use project `.env` files, the local `/v1` API or `--serve` on a network.
+
+### Security
+
+- **Opening a project no longer runs anything from it.** Project hooks, loosened permission or sandbox settings, `remoteAgentUrl`, and endpoint or tool-path variables in a project `.env` (for example `XDG_*`, `*_BASE_URL`, `CLAUDE_BIN`) apply only in a folder you trust. Until a trust prompt ships, trust a folder by starting thClaws with `THCLAWS_TRUST_PROJECT=1`.
+- **Sandboxed shell commands stay sandboxed.** Bash can't write to `.thclaws/`, and whether confinement works is checked once at start-up instead of read from a command's own output. Multi-user workspaces never run commands unconfined, and the local server's tokens are no longer passed to commands, MCP servers or hooks.
+- **The local `/v1` API (port 18443) always needs its token** and checks the Host and Origin headers. The token is in `~/.config/thclaws/loopback.json`. Deploy and restart are no longer served there.
+- **Web pages can't drive a local `--serve`.** It checks Host and Origin, and a request without an origin (`Origin: null`) can only read: no WebSocket, no writes.
+- **Agent-built UI tabs are isolated.** On `--serve` and the cloud they run in a sandboxed frame without access to the app. A tab can't choose which message type it sends, speak for another tab, or approve its own tool calls.
+- **Web fetches check every redirect and every DNS answer.** WebFetch, image fetching and KMS web ingest refuse to be redirected or resolved into private and metadata addresses.
+- **KMS page names can't leave the knowledge base** (`../` is refused), and the KMS viewer sanitizes the HTML it shows.
+- **Enterprise policy:** `deny_tools` now also covers UI tabs, the Agent SDK tool bridge, MCP widgets and `!` shell commands, and a pinned permission mode can't be changed.
+
+### Changed
+
+- **A project `.env` in a folder you haven't trusted sets only API keys and tokens** (names ending in `_API_KEY`, `_KEY`, `_TOKEN` or `_SECRET`). Other values in it — model names, regions, endpoints — are ignored with a warning. Put them in settings, your user-level `.env`, or trust the folder.
+- **`--serve` refuses to listen on a network address without `THCLAWS_SERVE_TOKEN`.** Loopback is unaffected; hosted runners and setups behind an authenticating proxy (`THCLAWS_SERVE_BEHIND_PROXY=1`) are exempt.
+- **Clients of the local `/v1` API must send the bearer token** from `loopback.json`.
+- **KmsDelete points at `/kms drop`** for deleting a whole knowledge base, instead of the agent removing folders by hand.
+- **On an AI Server box, the agent uses the internet only when you ask**, never to work around a failing local tool.
+- **Web scraping errors say what happened.** A page that doesn't exist or a site the scraper can't reach is reported as such, so the agent stops retrying it.
+
+### Added
+
+- **Enterprise:** organization RAG is available to cloud workspaces through the gateway, and LiteLLM (the AI Server hub's model router) works as a provider behind the gateway. The engine image also builds on arm64.
+
 ## [0.146.0] — 2026-10-25
 
 **On an AI Server box, nothing goes to the thClaws cloud unless the box allows it.** 0.145 kept documents and recordings on the box; 0.146 closes the rest and gives the box's hub an on/off switch.

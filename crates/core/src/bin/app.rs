@@ -77,8 +77,9 @@ struct Cli {
     #[arg(long)]
     no_session: bool,
 
-    /// Output format: text (default), stream-json
-    #[arg(long, default_value = "text")]
+    /// Print mode output: text (default) streams the answer; json prints one
+    /// object at the end (result, stop_reason, exit_code, usage, timing)
+    #[arg(long, default_value = "text", value_parser = ["text", "json"])]
     output_format: String,
 
     /// Comma-separated list of allowed tool names
@@ -89,9 +90,55 @@ struct Cli {
     #[arg(long)]
     disallowed_tools: Option<String>,
 
-    /// Max agent loop iterations per turn (0 = unlimited, default 200)
+    /// Max agent loop iterations per turn (0 = unlimited; default from
+    /// maxIterations, 50). In print mode, hitting it exits 3.
     #[arg(long)]
     max_iterations: Option<usize>,
+
+    /// Print mode: stop the turn after this many seconds, save the session
+    /// and exit 124
+    #[arg(long, value_name = "SECS")]
+    timeout: Option<u64>,
+
+    /// Print mode: sampling temperature, sent by OpenAI-compatible providers
+    /// (env THCLAWS_TEMPERATURE)
+    #[arg(long)]
+    temperature: Option<f64>,
+
+    /// Print mode: nucleus sampling top_p, sent by OpenAI-compatible
+    /// providers (env THCLAWS_TOP_P)
+    #[arg(long)]
+    top_p: Option<f64>,
+
+    /// Print mode: sampling seed, sent by OpenAI-compatible providers
+    /// (env THCLAWS_SEED)
+    #[arg(long)]
+    seed: Option<u64>,
+
+    /// Read the prompt from this file ("-" = stdin) instead of the
+    /// positional arguments
+    #[arg(long, value_name = "PATH")]
+    prompt_file: Option<std::path::PathBuf>,
+
+    /// Read the system prompt from this file ("-" = stdin)
+    #[arg(long, value_name = "PATH")]
+    system_prompt_file: Option<std::path::PathBuf>,
+
+    /// System prompt from the base prompt, date and working directory only:
+    /// no git, project instructions, memory, KMS, skills or MCP sections
+    /// (env THCLAWS_BARE=1). Pair with THCLAWS_FIXED_DATE=YYYY-MM-DD for a
+    /// prompt that is the same on every run
+    #[arg(long)]
+    bare: bool,
+
+    /// Max output tokens per model call (overrides maxTokens)
+    #[arg(long)]
+    max_tokens: Option<u32>,
+
+    /// Print mode: append every request body sent to the model to this
+    /// JSONL file (env THCLAWS_REQUEST_LOG). Created 0600
+    #[arg(long, value_name = "PATH")]
+    request_log: Option<std::path::PathBuf>,
 
     /// Run as a team agent
     #[arg(long)]
@@ -913,6 +960,10 @@ async fn main() {
     thclaws_core::audit::init();
 
     let cli = Cli::parse();
+    #[cfg(feature = "gui")]
+    if cli.serve {
+        thclaws_core::bots::supervisor::take_handover_from_stdin();
+    }
 
     // clap's `requires = "serve"` does not fire for a flag: `--serve` has an
     // implicit `false` default, which counts as present. Without this check
@@ -1041,6 +1092,7 @@ async fn main() {
         {
             if let Ok(cwd) = std::env::current_dir() {
                 use thclaws_core::bots::migrate::AutoOutcome;
+                thclaws_core::util::wait_for_reexec_parent(std::time::Duration::from_secs(15));
                 match thclaws_core::bots::migrate::auto_migrate_if_v2(&cwd) {
                     AutoOutcome::Migrated(report, moves_git) => {
                         eprintln!("\x1b[36m[thclaws] This workspace can now hold more than one agent.\x1b[0m");
@@ -1059,6 +1111,9 @@ async fn main() {
                     ),
                     AutoOutcome::Failed(e) => eprintln!(
                         "\x1b[33m[thclaws] could not upgrade this workspace ({e}) — opening it as it is\x1b[0m"
+                    ),
+                    AutoOutcome::GaveUp(n, e) => eprintln!(
+                        "\x1b[33m[thclaws] this workspace's upgrade failed {n} times ({e}) — not retrying; close thClaws and run `thclaws bots migrate` here\x1b[0m"
                     ),
                     AutoOutcome::AlreadyV3 => {}
                     AutoOutcome::NotV2 => match thclaws_core::bots::migrate::mint_if_fresh(&cwd) {
@@ -1199,18 +1254,18 @@ async fn main() {
     // servers that need to reach the user's authenticated LLM provider
     // (e.g. thclaws-gamedev-mcp's HTTP-transport server forwarding game
     // AI moves). Binds 127.0.0.1:18443 by default (override with
-    // $THCLAWS_LOOPBACK_PORT) with `THCLAWS_API_TOKEN=disable-auth` so
-    // the out-of-process server doesn't need to discover a per-launch
-    // token. Skipped under `--print` (short-lived runs don't host MCP
-    // widgets) and `--serve` (that path already mounts /v1 on the
-    // user's chosen bind; a parallel loopback would double-bind on
-    // operators who pick 18443 for serve, and serve users know their
-    // own URL already). Bind failures are logged + ignored — MCP-Apps
-    // widgets that don't need the bridge keep working without it.
+    // $THCLAWS_LOOPBACK_PORT) behind a per-launch bearer, exported as
+    // `THCLAWS_API_TOKEN` + `THCLAWS_LOOPBACK_URL` before anything below
+    // spawns a child (MCP servers, the v3 host's agents), and written to
+    // `~/.config/<app>/loopback.json` for clients we did not spawn. Not
+    // started under `allow_serve: false`. Skipped under `--print`
+    // (short-lived runs don't host MCP widgets) and `--serve` (that path
+    // already mounts /v1 on the user's chosen bind). Failures are logged
+    // + ignored — MCP-Apps widgets that don't need the bridge keep working.
     if !cli.print && !cli.serve {
         if let Err(e) = thclaws_core::api_v1::spawn_loopback().await {
             eprintln!(
-                "\x1b[33m[api_v1] loopback listener failed to bind: {e} — out-of-process MCP-Apps tools relying on the /v1 bridge (e.g. GamedevAiMove) won't be reachable; set THCLAWS_LOOPBACK_PORT to pick a free port\x1b[0m"
+                "\x1b[33m[api_v1] loopback listener not started: {e} — out-of-process MCP-Apps tools relying on the /v1 bridge (e.g. GamedevAiMove) won't be reachable; set THCLAWS_LOOPBACK_PORT if the port is taken\x1b[0m"
             );
         }
     }
@@ -1411,10 +1466,9 @@ async fn main() {
                     }
                 };
                 let token = thclaws_core::bots::supervisor::mint_token();
-                // Read by the host when it authenticates, and inherited by
-                // every child — which re-mints its own, so this never becomes
-                // a child's.
-                std::env::set_var("THCLAWS_SERVE_TOKEN", &token);
+                // In-process, not the env: a child inherits the env at exec,
+                // where any same-user process can read it back.
+                thclaws_core::api_v1::guard::set_serve_token(Some(token.clone()));
                 let cwd = std::env::current_dir().unwrap_or_default();
                 let default_bot = thclaws_core::bots::BotsConfig::load(&cwd)
                     .ok()
@@ -1463,6 +1517,32 @@ async fn main() {
     if let Some(ref sp) = cli.system_prompt {
         config.system_prompt = sp.clone();
     }
+    if let Some(ref path) = cli.system_prompt_file {
+        let stdin_twice = path.as_os_str() == "-"
+            && cli
+                .prompt_file
+                .as_ref()
+                .is_some_and(|p| p.as_os_str() == "-");
+        if stdin_twice {
+            eprintln!(
+                "\x1b[31m--prompt-file and --system-prompt-file can't both read stdin\x1b[0m"
+            );
+            std::process::exit(1);
+        }
+        match read_text_arg(path) {
+            Ok(sp) => config.system_prompt = sp,
+            Err(e) => {
+                eprintln!(
+                    "\x1b[31m--system-prompt-file {}: {e}\x1b[0m",
+                    path.display()
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+    if cli.bare {
+        std::env::set_var("THCLAWS_BARE", "1");
+    }
     if let Some(ref tools) = cli.allowed_tools {
         config.allowed_tools = Some(tools.split(',').map(|s| s.trim().to_string()).collect());
     }
@@ -1474,6 +1554,9 @@ async fn main() {
     }
     if let Some(n) = cli.max_iterations {
         config.max_iterations = n;
+    }
+    if let Some(n) = cli.max_tokens {
+        config.max_tokens = n;
     }
     if let Some(ref agent_name) = cli.team_agent {
         let team_dir = cli.team_dir.as_deref().unwrap_or(".thclaws/state/team");
@@ -1507,17 +1590,47 @@ async fn main() {
             std::process::exit(1);
         }
     } else if cli.print {
-        let prompt = cli.prompt.join(" ");
+        let prompt = match &cli.prompt_file {
+            Some(path) if !cli.prompt.is_empty() => {
+                eprintln!(
+                    "\x1b[31m--prompt-file {} and a positional prompt: pick one\x1b[0m",
+                    path.display()
+                );
+                std::process::exit(1);
+            }
+            Some(path) => match read_text_arg(path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("\x1b[31m--prompt-file {}: {e}\x1b[0m", path.display());
+                    std::process::exit(1);
+                }
+            },
+            None => cli.prompt.join(" "),
+        };
         if prompt.is_empty() {
             eprintln!("\x1b[31m--print requires a prompt argument\x1b[0m");
             std::process::exit(1);
         }
-        if let Err(e) =
-            thclaws_core::repl::run_print_mode_with(config, &prompt, cli.verbose, !cli.no_session)
-                .await
-        {
-            eprintln!("\n\x1b[31merror: {e}\x1b[0m");
-            std::process::exit(1);
+        let opts = thclaws_core::repl::PrintOptions {
+            verbose: cli.verbose,
+            save_session: !cli.no_session,
+            json: cli.output_format == "json",
+            timeout: cli.timeout.map(std::time::Duration::from_secs),
+            temperature: cli.temperature,
+            top_p: cli.top_p,
+            seed: cli.seed,
+            request_log: cli.request_log.clone(),
+        };
+        let code = match thclaws_core::repl::run_print_mode_opts(config, &prompt, opts).await {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("\n\x1b[31merror: {e}\x1b[0m");
+                std::process::exit(1);
+            }
+        };
+        if code != 0 {
+            thclaws_core::audit::shutdown();
+            std::process::exit(code);
         }
         thclaws_core::audit::shutdown();
     } else {
@@ -1666,9 +1779,16 @@ async fn run_bots_subcommand(cmd: BotsCmd) -> i32 {
                         migrate::Status::Migrate => println!(
                             "layout     v2 (single agent) — `thclaws bots migrate` moves it to v3"
                         ),
-                        migrate::Status::Resume(phase) => println!(
-                            "layout     MIGRATION INTERRUPTED at '{phase:?}' — re-run `thclaws bots migrate` to finish it"
-                        ),
+                        migrate::Status::Resume(phase) => {
+                            println!(
+                                "layout     MIGRATION INTERRUPTED at '{phase:?}' — re-run `thclaws bots migrate` to finish it"
+                            );
+                            if let Some((n, e)) = migrate::stuck_migration(&ws) {
+                                println!(
+                                    "attempts   {n} failed, last: {e} — opening the workspace no longer retries it"
+                                );
+                            }
+                        }
                     }
                     match thclaws_core::bots::BotsConfig::load(&ws) {
                         Ok(cfg) => {
@@ -2692,5 +2812,16 @@ async fn run_shell_subcommand(cmd: ShellCmd) -> i32 {
                 }
             }
         }
+    }
+}
+
+/// A `--…-file` argument: the file's text, or stdin for "-".
+fn read_text_arg(path: &std::path::Path) -> std::io::Result<String> {
+    if path.as_os_str() == "-" {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+        Ok(s)
+    } else {
+        std::fs::read_to_string(path)
     }
 }

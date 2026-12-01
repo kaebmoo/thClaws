@@ -114,6 +114,33 @@ pub struct Policies {
     /// Phase 6 — installs come only from the org's private marketplace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marketplace: Option<MarketplacePolicy>,
+    /// dev-plan/74 — pay-per-use for approved sources, inside company limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payments: Option<PaymentsPolicy>,
+}
+
+/// Micropayments only: web reads, APIs, per-call data. A policy without
+/// this block refuses every payment; inside it the agent pays without
+/// asking, and anything outside it is refused, never prompted.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PaymentsPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Asset the caps are written in (default USDC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
+    /// Host globs (`*.example.com`) or URL prefixes. Empty = nothing.
+    #[serde(default)]
+    pub allowed_sources: Vec<String>,
+    /// Hard per-request ceiling, decimal string (e.g. `"0.05"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_request: Option<String>,
+    /// Calendar-month cap, decimal string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_budget: Option<String>,
+    /// Agents that may pay (`main`, or an agent name). Empty = any.
+    #[serde(default)]
+    pub agents: Vec<String>,
 }
 
 /// Skills, plugins, subagents and MCP servers install only by name from
@@ -386,6 +413,13 @@ pub fn runtime() -> Option<&'static RuntimePolicy> {
         .filter(|r| r.enabled)
 }
 
+/// The active `payments` block, when enabled.
+pub fn payments() -> Option<&'static PaymentsPolicy> {
+    active()
+        .and_then(|a| a.policy.policies.payments.as_ref())
+        .filter(|p| p.enabled)
+}
+
 /// The active `gateway` block when it is the customer's own thClaws
 /// gateway (`kind: "thclaws"`). The single accessor every lock knob reads
 /// first — the routed/locked provider list, the gateway base URL, the
@@ -468,7 +502,73 @@ pub fn denied_tools() -> Vec<String> {
 
 /// Whether a given tool may run at all under the active policy.
 pub fn tool_allowed(name: &str) -> bool {
-    !denied_tools().iter().any(|d| d.eq_ignore_ascii_case(name))
+    tool_allowed_in(&denied_tools(), name)
+}
+
+pub fn tool_allowed_in(denied: &[String], name: &str) -> bool {
+    !denied.iter().any(|d| d.eq_ignore_ascii_case(name))
+}
+
+/// Error text for a tool the org denies, shared by every dispatch path.
+pub fn tool_denied_message(name: &str) -> String {
+    format!("tool '{name}' is disabled by your organisation's policy")
+}
+
+use crate::permissions::PermissionMode;
+
+fn mode_rank(m: PermissionMode) -> u8 {
+    match m {
+        PermissionMode::Auto => 0,
+        PermissionMode::Plan => 2,
+        _ => 1,
+    }
+}
+
+fn mode_from_forced(f: &str) -> Option<PermissionMode> {
+    match f {
+        "auto" => Some(PermissionMode::Auto),
+        "ask" => Some(PermissionMode::Ask),
+        "plan" => Some(PermissionMode::Plan),
+        _ => None,
+    }
+}
+
+/// Never let the live mode be looser than the org-forced one. Stricter is
+/// kept (plan mode while `ask` is forced; channel-gated asks).
+pub fn clamp_mode_to(forced: Option<&str>, m: PermissionMode) -> PermissionMode {
+    match forced.and_then(mode_from_forced) {
+        Some(f) if mode_rank(m) < mode_rank(f) => f,
+        _ => m,
+    }
+}
+
+/// `clamp_mode_to` against the active policy. Multiuser keeps its own
+/// forced Auto: approvals can't be routed to one member there.
+pub fn clamp_permission_mode(m: PermissionMode) -> PermissionMode {
+    if crate::workdir::is_multiuser() {
+        return m;
+    }
+    clamp_mode_to(forced_permission_mode().as_deref(), m)
+}
+
+/// Refusal for a user-initiated mode switch (`/permissions`, a shell's
+/// mode selector) that would leave the org-forced mode.
+pub fn permission_mode_refusal_for(
+    forced: Option<&str>,
+    requested: PermissionMode,
+) -> Option<String> {
+    let f = forced?;
+    let fm = mode_from_forced(f)?;
+    if mode_rank(requested) == mode_rank(fm) {
+        return None;
+    }
+    Some(format!(
+        "Permission mode is set by your organisation ('{f}') and can't be changed."
+    ))
+}
+
+pub fn permission_mode_refusal(requested: PermissionMode) -> Option<String> {
+    permission_mode_refusal_for(forced_permission_mode().as_deref(), requested)
 }
 
 /// Whether thClaws Remote may connect.
@@ -955,6 +1055,53 @@ fn fingerprint_matches(expected: &str, actual: &str) -> bool {
 }
 
 #[cfg(test)]
+mod permission_pin_tests {
+    use super::*;
+
+    /// H4: an org-pinned mode can't be switched by a user setter, and the
+    /// live mode never ends up looser than the pin.
+    #[test]
+    fn pinned_permission_mode_not_changeable() {
+        let ask = Some("ask");
+        assert!(permission_mode_refusal_for(ask, PermissionMode::Auto).is_some());
+        assert!(permission_mode_refusal_for(ask, PermissionMode::Ask).is_none());
+        assert!(permission_mode_refusal_for(ask, PermissionMode::LineGated).is_none());
+        assert!(permission_mode_refusal_for(Some("auto"), PermissionMode::Ask).is_some());
+        assert!(permission_mode_refusal_for(None, PermissionMode::Auto).is_none());
+        let msg = permission_mode_refusal_for(ask, PermissionMode::Auto).unwrap();
+        assert!(msg.contains("organisation"), "{msg}");
+
+        assert_eq!(
+            clamp_mode_to(ask, PermissionMode::Auto),
+            PermissionMode::Ask
+        );
+        assert_eq!(
+            clamp_mode_to(ask, PermissionMode::Plan),
+            PermissionMode::Plan
+        );
+        assert_eq!(
+            clamp_mode_to(Some("plan"), PermissionMode::Ask),
+            PermissionMode::Plan
+        );
+        assert_eq!(
+            clamp_mode_to(None, PermissionMode::Auto),
+            PermissionMode::Auto
+        );
+        assert_eq!(
+            clamp_mode_to(Some("auto"), PermissionMode::Ask),
+            PermissionMode::Ask
+        );
+    }
+
+    #[test]
+    fn tool_allowed_in_is_case_insensitive() {
+        let denied = vec!["Bash".to_string()];
+        assert!(!tool_allowed_in(&denied, "bash"));
+        assert!(tool_allowed_in(&denied, "Read"));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1400,6 +1547,7 @@ mod tests {
                 audit: None,
                 runtime: None,
                 marketplace: None,
+                payments: None,
             },
             signature: Some("sig".into()),
         };

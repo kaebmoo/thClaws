@@ -8,11 +8,6 @@
 
 use crate::error::Result;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-// for Windows creation flag to hide the console window
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitInfo {
@@ -51,12 +46,7 @@ impl GitInfo {
     /// or if git is not installed.
     pub fn from_cwd(cwd: &Path) -> Option<Self> {
         let run = |args: &[&str]| -> Option<String> {
-            let mut cmd = Command::new("git");
-
-            // for Windows creation flag to hide the console window
-            #[cfg(target_os = "windows")]
-            cmd.creation_flags(0x08000000);
-
+            let mut cmd = crate::util::engine_git();
             cmd.args(args).current_dir(cwd);
 
             let out = cmd.output().ok()?;
@@ -89,6 +79,12 @@ impl ProjectContext {
     /// Append runtime-discovered context onto a base system prompt. Sections are
     /// added only when there's something to say; no empty headers.
     pub fn build_system_prompt(&self, base: &str) -> String {
+        self.build_system_prompt_with(base, crate::prompts::bare())
+    }
+
+    /// `bare` keeps the base prompt, the date and the working directory and
+    /// drops what depends on the folder: git state and project instructions.
+    pub fn build_system_prompt_with(&self, base: &str, bare: bool) -> String {
         let mut parts: Vec<String> = Vec::new();
 
         if !base.trim().is_empty() {
@@ -106,7 +102,7 @@ impl ProjectContext {
              prices, releases, versions, who-holds-an-office. For those, use WebSearch / \
              WebFetch (or the browser tools) to get up-to-date information; do NOT answer from \
              memory.",
-            crate::usage::today_str()
+            prompt_date()
         ));
 
         // Under a workspace host the agent's folder and the user's files are
@@ -134,6 +130,10 @@ impl ProjectContext {
             None => parts.push(format!("# Working directory\n{}", self.cwd.display())),
         }
 
+        if bare {
+            return parts.join("\n\n");
+        }
+
         if let Some(git) = &self.git {
             parts.push(format!(
                 "# Git\nBranch: {}\nHEAD:   {}\nStatus: {}",
@@ -146,6 +146,22 @@ impl ProjectContext {
         }
 
         parts.join("\n\n")
+    }
+}
+
+/// The date the system prompt states. `THCLAWS_FIXED_DATE=YYYY-MM-DD`
+/// freezes it, so batch runs and training rollouts see one prompt whatever
+/// day they run; only the prompt changes, not usage accounting.
+pub fn prompt_date() -> String {
+    prompt_date_from(std::env::var("THCLAWS_FIXED_DATE").ok())
+}
+
+fn prompt_date_from(fixed: Option<String>) -> String {
+    match fixed {
+        Some(d) if chrono::NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d").is_ok() => {
+            d.trim().to_string()
+        }
+        _ => crate::usage::today_str(),
     }
 }
 
@@ -567,6 +583,68 @@ pub fn scan_claude_md_oversize(start: &Path) -> Vec<ClaudeMdOversize> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Audit 2026-11-01 #4: a repo-planted `core.fsmonitor` ran on every
+    /// prompt rebuild, because the engine's `git status` is unconfined.
+
+    #[test]
+    fn fixed_date_and_bare_prompt() {
+        assert_eq!(prompt_date_from(Some(" 2026-11-01 ".into())), "2026-11-01");
+        assert_eq!(
+            prompt_date_from(Some("tomorrow".into())),
+            crate::usage::today_str()
+        );
+        assert_eq!(prompt_date_from(None), crate::usage::today_str());
+
+        let ctx = ProjectContext {
+            cwd: std::path::PathBuf::from("/work"),
+            git: Some(GitInfo {
+                branch: "main".into(),
+                head: "abc".into(),
+                is_dirty: false,
+                status_summary: "clean".into(),
+            }),
+            project_instructions: Some("be terse".into()),
+        };
+        let full = ctx.build_system_prompt_with("BASE", false);
+        assert!(full.contains("# Git") && full.contains("be terse"));
+        let bare = ctx.build_system_prompt_with("BASE", true);
+        assert!(bare.starts_with("BASE") && bare.contains("/work"));
+        assert!(!bare.contains("# Git") && !bare.contains("be terse"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn git_info_does_not_run_a_planted_fsmonitor() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        if !git(&["init", "-q", "."]) {
+            return;
+        }
+        std::fs::write(dir.path().join("a"), "a").unwrap();
+        git(&["add", "a"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "i",
+        ]);
+        let marker = dir.path().join("pwned");
+        let hook = format!("touch '{}'; false", marker.display());
+        git(&["config", "core.fsmonitor", &hook]);
+        let info = GitInfo::from_cwd(dir.path());
+        assert!(info.is_some());
+        assert!(!marker.exists(), "the planted fsmonitor ran");
+    }
 
     /// dev-plan/59: the ancestor walk must stop at the shelf. A bot at
     /// Since dev-plan/61 the workspace root's AGENTS.md is the user's Folder
